@@ -1,1 +1,533 @@
+name: Build APK
 
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Generate project
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'EOF0'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.king.pvzl"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.king.pvzl"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-extended")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+          }
+          EOF0
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="PVZ 启动器"
+                  android:theme="@style/Theme.PVZL">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fp"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF1
+          mkdir -p "$(dirname 'app/src/main/java/com/king/pvzl/Data.kt')"
+          cat > 'app/src/main/java/com/king/pvzl/Data.kt' <<'EOF2'
+          package com.king.pvzl
+
+          import android.content.Context
+          import android.net.Uri
+          import androidx.core.content.pm.PackageInfoCompat
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.util.UUID
+
+          data class Instance(
+              val id: String,
+              val name: String,
+              val pkg: String,
+              val versionName: String,
+              val versionCode: Long,
+              val isMod: Boolean
+          )
+
+          class Repo(private val ctx: Context) {
+              private val dir = File(ctx.filesDir, "instances").apply { mkdirs() }
+              private val index = File(ctx.filesDir, "index.json")
+
+              fun apk(i: Instance) = File(dir, "${i.id}.apk")
+
+              fun load(): List<Instance> = runCatching {
+                  val a = JSONArray(index.readText())
+                  (0 until a.length()).map {
+                      val o = a.getJSONObject(it)
+                      Instance(
+                          o.getString("id"), o.getString("name"), o.getString("pkg"),
+                          o.getString("vn"), o.getLong("vc"), o.getBoolean("mod")
+                      )
+                  }
+              }.getOrDefault(emptyList())
+
+              fun save(list: List<Instance>) {
+                  val a = JSONArray()
+                  list.forEach {
+                      a.put(
+                          JSONObject().put("id", it.id).put("name", it.name).put("pkg", it.pkg)
+                              .put("vn", it.versionName).put("vc", it.versionCode).put("mod", it.isMod)
+                      )
+                  }
+                  index.writeText(a.toString())
+              }
+
+              /** 把用户选中的 APK 复制到启动器私有目录，并解析包名/版本 */
+              fun import(uri: Uri, name: String, isMod: Boolean): Result<Instance> = runCatching {
+                  val id = UUID.randomUUID().toString()
+                  val f = File(dir, "$id.apk")
+                  ctx.contentResolver.openInputStream(uri)!!.use { input ->
+                      f.outputStream().use { input.copyTo(it) }
+                  }
+                  val pi = ctx.packageManager.getPackageArchiveInfo(f.path, 0)
+                  if (pi == null) {
+                      f.delete()
+                      error("不是有效的 APK（不支持 xapk / apks 分包）")
+                  }
+                  Instance(
+                      id, name.ifBlank { "PVZ" }, pi.packageName, pi.versionName ?: "?",
+                      PackageInfoCompat.getLongVersionCode(pi), isMod
+                  )
+              }
+
+              fun delete(i: Instance) {
+                  apk(i).delete()
+              }
+          }
+          EOF2
+          mkdir -p "$(dirname 'app/src/main/java/com/king/pvzl/Launcher.kt')"
+          cat > 'app/src/main/java/com/king/pvzl/Launcher.kt' <<'EOF3'
+          package com.king.pvzl
+
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.net.Uri
+          import android.provider.Settings
+          import androidx.core.content.FileProvider
+          import androidx.core.content.pm.PackageInfoCompat
+          import androidx.core.graphics.drawable.toBitmap
+
+          /** 已安装且版本一致 -> 直接启动；否则唤起系统安装器 */
+          fun launchInstance(ctx: Context, repo: Repo, i: Instance): String? {
+              val pm = ctx.packageManager
+              val installed = runCatching { pm.getPackageInfo(i.pkg, 0) }.getOrNull()
+              if (installed != null && PackageInfoCompat.getLongVersionCode(installed) == i.versionCode) {
+                  val intent = pm.getLaunchIntentForPackage(i.pkg)
+                      ?: return "该应用没有可启动的入口"
+                  ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  return null
+              }
+              if (!pm.canRequestPackageInstalls()) {
+                  ctx.startActivity(
+                      Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}"))
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  )
+                  return "请先允许本启动器安装应用，返回后再点启动"
+              }
+              val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fp", repo.apk(i))
+              ctx.startActivity(
+                  Intent(Intent.ACTION_VIEW)
+                      .setDataAndType(uri, "application/vnd.android.package-archive")
+                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+              )
+              return "安装完成后，再点一次“启动”即可进入游戏"
+          }
+
+          fun loadIcon(ctx: Context, repo: Repo, i: Instance): Bitmap? = runCatching {
+              val pm = ctx.packageManager
+              val path = repo.apk(i).path
+              val pi = pm.getPackageArchiveInfo(path, 0)!!
+              val ai = pi.applicationInfo!!
+              ai.sourceDir = path
+              ai.publicSourceDir = path
+              ai.loadIcon(pm).toBitmap(128, 128)
+          }.getOrNull()
+          EOF3
+          mkdir -p "$(dirname 'app/src/main/java/com/king/pvzl/MainActivity.kt')"
+          cat > 'app/src/main/java/com/king/pvzl/MainActivity.kt' <<'EOF4'
+          package com.king.pvzl
+
+          import android.app.Application
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.Image
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Add
+          import androidx.compose.material.icons.filled.MoreVert
+          import androidx.compose.material.icons.filled.PlayArrow
+          import androidx.compose.material.icons.filled.SportsEsports
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.input.nestedscroll.nestedScroll
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.AndroidViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+
+          class VM(app: Application) : AndroidViewModel(app) {
+              val repo = Repo(app)
+              val items = mutableStateListOf<Instance>().also { it.addAll(repo.load()) }
+
+              fun import(uri: Uri, name: String, isMod: Boolean, onError: (String) -> Unit) {
+                  viewModelScope.launch {
+                      val r = withContext(Dispatchers.IO) { repo.import(uri, name, isMod) }
+                      r.onSuccess { items.add(it); repo.save(items.toList()) }
+                          .onFailure { onError(it.message ?: "导入失败") }
+                  }
+              }
+
+              fun remove(i: Instance) {
+                  items.remove(i)
+                  repo.delete(i)
+                  repo.save(items.toList())
+              }
+
+              fun rename(i: Instance, name: String) {
+                  val idx = items.indexOf(i)
+                  if (idx >= 0) {
+                      items[idx] = i.copy(name = name.ifBlank { i.name })
+                      repo.save(items.toList())
+                  }
+              }
+          }
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  enableEdgeToEdge()
+                  setContent { PvzTheme { App() } }
+              }
+          }
+
+          @Composable
+          fun PvzTheme(content: @Composable () -> Unit) {
+              val dark = androidx.compose.foundation.isSystemInDarkTheme()
+              val ctx = LocalContext.current
+              val scheme = when {
+                  Build.VERSION.SDK_INT >= 31 ->
+                      if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+                  dark -> darkColorScheme(primary = Color(0xFF9BE564))
+                  else -> lightColorScheme(primary = Color(0xFF2E7D32))
+              }
+              MaterialTheme(colorScheme = scheme, content = content)
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun App(vm: VM = viewModel()) {
+              val ctx = LocalContext.current
+              val snack = remember { SnackbarHostState() }
+              val scope = rememberCoroutineScope()
+              var pending by remember { mutableStateOf<Uri?>(null) }
+              var renaming by remember { mutableStateOf<Instance?>(null) }
+              val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { pending = it }
+              val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+              fun say(msg: String) = scope.launch { snack.showSnackbar(msg) }
+
+              Scaffold(
+                  modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
+                  topBar = { LargeTopAppBar(title = { Text("PVZ 启动器") }, scrollBehavior = scroll) },
+                  floatingActionButton = {
+                      ExtendedFloatingActionButton(
+                          onClick = { picker.launch(arrayOf("*/*")) },
+                          icon = { Icon(Icons.Default.Add, null) },
+                          text = { Text("添加版本") }
+                      )
+                  },
+                  snackbarHost = { SnackbarHost(snack) }
+              ) { pad ->
+                  if (vm.items.isEmpty()) {
+                      Column(
+                          Modifier.fillMaxSize().padding(pad).padding(32.dp),
+                          verticalArrangement = Arrangement.Center,
+                          horizontalAlignment = Alignment.CenterHorizontally
+                      ) {
+                          Icon(Icons.Default.SportsEsports, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
+                          Spacer(Modifier.height(16.dp))
+                          Text("还没有版本", style = MaterialTheme.typography.titleLarge)
+                          Spacer(Modifier.height(8.dp))
+                          Text(
+                              "点击右下角“添加版本”，导入 PVZ 原版或改版的 APK",
+                              style = MaterialTheme.typography.bodyMedium,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant
+                          )
+                      }
+                  } else {
+                      LazyColumn(
+                          contentPadding = PaddingValues(
+                              start = 16.dp, end = 16.dp,
+                              top = pad.calculateTopPadding() + 8.dp, bottom = 112.dp
+                          )
+                      ) {
+                          items(vm.items, key = { it.id }) { inst ->
+                              InstanceCard(
+                                  inst, vm,
+                                  onPlay = { launchInstance(ctx, vm.repo, inst)?.let(::say) },
+                                  onRename = { renaming = inst }
+                              )
+                          }
+                      }
+                  }
+              }
+
+              pending?.let { uri ->
+                  AddDialog(
+                      onDismiss = { pending = null },
+                      onConfirm = { name, mod ->
+                          pending = null
+                          vm.import(uri, name, mod) { say(it) }
+                      }
+                  )
+              }
+
+              renaming?.let { inst ->
+                  var text by remember { mutableStateOf(inst.name) }
+                  AlertDialog(
+                      onDismissRequest = { renaming = null },
+                      title = { Text("重命名") },
+                      text = { OutlinedTextField(text, { text = it }, singleLine = true) },
+                      confirmButton = {
+                          TextButton({ vm.rename(inst, text); renaming = null }) { Text("确定") }
+                      },
+                      dismissButton = { TextButton({ renaming = null }) { Text("取消") } }
+                  )
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun AddDialog(onDismiss: () -> Unit, onConfirm: (String, Boolean) -> Unit) {
+              var name by remember { mutableStateOf("") }
+              var mod by remember { mutableStateOf(false) }
+              AlertDialog(
+                  onDismissRequest = onDismiss,
+                  title = { Text("添加版本") },
+                  text = {
+                      Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                          OutlinedTextField(
+                              name, { name = it }, label = { Text("显示名称") },
+                              singleLine = true, modifier = Modifier.fillMaxWidth()
+                          )
+                          SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                              SegmentedButton(
+                                  selected = !mod, onClick = { mod = false },
+                                  shape = SegmentedButtonDefaults.itemShape(0, 2)
+                              ) { Text("原版") }
+                              SegmentedButton(
+                                  selected = mod, onClick = { mod = true },
+                                  shape = SegmentedButtonDefaults.itemShape(1, 2)
+                              ) { Text("改版") }
+                          }
+                      }
+                  },
+                  confirmButton = { TextButton({ onConfirm(name, mod) }) { Text("导入") } },
+                  dismissButton = { TextButton(onDismiss) { Text("取消") } }
+              )
+          }
+
+          @Composable
+          fun InstanceCard(inst: Instance, vm: VM, onPlay: () -> Unit, onRename: () -> Unit) {
+              val ctx = LocalContext.current
+              val icon by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, inst.id) {
+                  value = withContext(Dispatchers.IO) { loadIcon(ctx, vm.repo, inst)?.asImageBitmap() }
+              }
+              var menu by remember { mutableStateOf(false) }
+
+              ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                  Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                      val shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp)
+                      if (icon != null) {
+                          Image(icon!!, null, Modifier.size(56.dp).clip(shape))
+                      } else {
+                          Box(
+                              Modifier.size(56.dp).clip(shape)
+                                  .then(Modifier),
+                              contentAlignment = Alignment.Center
+                          ) { Icon(Icons.Default.SportsEsports, null, Modifier.size(40.dp)) }
+                      }
+                      Spacer(Modifier.width(16.dp))
+                      Column(Modifier.weight(1f)) {
+                          Text(inst.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                          Text(
+                              "v${inst.versionName} · ${inst.pkg}",
+                              style = MaterialTheme.typography.bodySmall,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              maxLines = 1, overflow = TextOverflow.Ellipsis
+                          )
+                          Spacer(Modifier.height(6.dp))
+                          AssistChip(onClick = {}, label = { Text(if (inst.isMod) "改版" else "原版") })
+                      }
+                      FilledTonalButton(onPlay) {
+                          Icon(Icons.Default.PlayArrow, null)
+                          Spacer(Modifier.width(4.dp))
+                          Text("启动")
+                      }
+                      Box {
+                          IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, null) }
+                          DropdownMenu(menu, { menu = false }) {
+                              DropdownMenuItem(text = { Text("重命名") }, onClick = { menu = false; onRename() })
+                              DropdownMenuItem(text = { Text("删除") }, onClick = { menu = false; vm.remove(inst) })
+                          }
+                      }
+                  }
+              }
+          }
+          EOF4
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_launcher.xml')"
+          cat > 'app/src/main/res/drawable/ic_launcher.xml' <<'EOF5'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#2E7D32" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#9BE564" android:pathData="M54,54m-26,0a26,26 0,1 1,52 0a26,26 0,1 1,-52 0" />
+              <path android:fillColor="#2E7D32" android:pathData="M46,40L46,68L70,54z" />
+          </vector>
+          EOF5
+          mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
+          cat > 'app/src/main/res/values/themes.xml' <<'EOF6'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.PVZL" parent="Theme.Material3.DayNight.NoActionBar" />
+          </resources>
+          EOF6
+          mkdir -p "$(dirname 'app/src/main/res/xml/paths.xml')"
+          cat > 'app/src/main/res/xml/paths.xml' <<'EOF7'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <files-path name="inst" path="instances/" />
+          </paths>
+          EOF7
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'EOF8'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          EOF8
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'EOF9'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF9
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'EOF10'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "PVZLauncher"
+          include(":app")
+          EOF10
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PVZ-Launcher-apk
+          path: app/build/outputs/apk/debug/*.apk
